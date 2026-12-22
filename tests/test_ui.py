@@ -8,10 +8,11 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 try:
-    from PyQt6.QtCore import QMetaObject, QUrl
+    from PyQt6.QtCore import QMetaObject, QPoint, Qt, QUrl
     from PyQt6.QtGui import QFont, QGuiApplication
     from PyQt6.QtQml import QQmlComponent, QQmlEngine
-    from PyQt6.QtQuick import QQuickItem
+    from PyQt6.QtQuick import QQuickItem, QQuickWindow
+    from PyQt6.QtTest import QTest
 except ImportError:
     QGuiApplication = None
 
@@ -21,12 +22,14 @@ QML = (ROOT / "contents/ui/main.qml").read_text()
 IMPORTS = "\n".join(line for line in QML.splitlines() if line.startswith("import ") and "plasmoid" not in line)
 PROPERTIES = '''
     property bool isActive: true
+    property bool hasError: false
     property string gameTitle: "Current Game"
     property string appId: "222"
     property int percent: 100
     property string counts: "100/100"
     property int threads: 8
     property bool expanded: false
+    property string progressText: "Pass 2: 100%"
 '''
 
 
@@ -93,6 +96,55 @@ Item {
             self.assertEqual(obj.property("exitCode"), 0, obj.property("errorOutput"))
             self.assertEqual(json.loads(obj.property("output")), {"active": True, "percent": 42})
 
+    def test_status_updates_including_helper_failures(self):
+        head = QML.split("PlasmoidItem {", 1)[1].split("    Plasmoid.icon:", 1)[0]
+        head = head.replace("toolTipMainText:", "property string toolTipMainText:")
+        head = head.replace("toolTipSubText:", "property string toolTipSubText:")
+        update = "    function updateStatus(" + QML.split("    function updateStatus(", 1)[1].split("\n    Plasma5Support.DataSource", 1)[0]
+        obj = self.create("import QtQuick\nItem {" + head + update + '''
+    property int exitCode: 0
+    property string stdout: ""
+    function apply() { updateStatus(exitCode, stdout) }
+}''', ROOT / "contents/ui/StatusTest.qml")
+        active = {"active": True, "game": "Current Game", "percent": 1, "counts": "30/2900", "pass": 2}
+        cases = (
+            (0, json.dumps(active), True, False, "Compiling shaders: Pass 2: 1% (30/2900)"),
+            (1, "", False, True, "Could not check shader status"),
+            (0, json.dumps(dict(active, counts="", **{"pass": 0})), True, False, "Compiling shaders: 1%"),
+            (0, "not json", False, True, "Could not check shader status"),
+            (0, '{"active": false}', False, False, "No shaders currently compiling"),
+        )
+        for code, stdout, is_active, has_error, tooltip in cases:
+            with self.subTest(code=code, stdout=stdout):
+                obj.setProperty("exitCode", code)
+                obj.setProperty("stdout", stdout)
+                QMetaObject.invokeMethod(obj, "apply")
+                self.assertEqual((obj.property("isActive"), obj.property("hasError"), obj.property("toolTipSubText")),
+                                 (is_active, has_error, tooltip))
+
+    def test_click_closes_popup_that_lost_focus_on_press(self):
+        compact = QML.split("compactRepresentation: ", 1)[1].split("\n    fullRepresentation:", 1)[0]
+        obj = self.create(IMPORTS + '''
+Item {
+    id: root
+    width: 100
+    height: 40
+''' + PROPERTIES + compact + "\n}", ROOT / "contents/ui/ClickTest.qml")
+        window = QQuickWindow()
+        self.addCleanup(window.close)
+        window.resize(100, 40)
+        obj.setParentItem(window.contentItem())
+        window.show()
+        self.settle()
+        button, no_modifier, position = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(50, 20)
+        for before in (True, False):
+            with self.subTest(expanded=before):
+                obj.setProperty("expanded", before)
+                QTest.mousePress(window, button, no_modifier, position)
+                obj.setProperty("expanded", False)
+                QTest.mouseRelease(window, button, no_modifier, position)
+                self.assertEqual(obj.property("expanded"), not before)
+
     def test_compact_layout_reserves_width_for_idle_and_active_states(self):
         compact = QML.split("compactRepresentation: ", 1)[1].split("\n    fullRepresentation:", 1)[0]
         obj = self.create(IMPORTS + '''
@@ -130,8 +182,9 @@ Item {
         obj = self.create(IMPORTS + "\n" + full, ROOT / "contents/ui/FullTest.qml")
         obj.setProperty("width", 360)
         obj.setProperty("height", 240)
-        for active in (True, False):
+        for active, error in ((True, False), (False, False), (False, True)):
             obj.setProperty("isActive", active)
+            obj.setProperty("hasError", error)
             self.settle()
             items = [obj]
             visible_text = []
@@ -143,9 +196,11 @@ Item {
             if active:
                 self.assertIn("Current Game", visible_text)
                 self.assertIn("8 CPU threads", visible_text)
-                self.assertNotIn("✓ All shaders up to date", visible_text)
+                self.assertIn("Pass 2: 100% completed", visible_text)
+                self.assertNotIn("No shaders compiling", visible_text)
             else:
-                self.assertIn("✓ All shaders up to date", visible_text)
+                self.assertEqual("No shaders compiling" in visible_text, not error)
+                self.assertEqual("Could not check shader status" in visible_text, error)
                 self.assertNotIn("Current Game", visible_text)
 
 

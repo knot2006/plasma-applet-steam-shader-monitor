@@ -19,7 +19,6 @@ When Steam downloads Vulkan shader pre-caching packages, it processes and compil
 
 <div align="center">
   <p><strong>Panel & Taskbar Integration (Live Active State)</strong></p>
->
   <img src="screenshot-active.png" alt="Steam Shader Monitor - Active Compilation" width="48%" />
   <img src="screenshot-idle.png" alt="Steam Shader Monitor - Idle" width="48%" />
 </div>
@@ -30,7 +29,7 @@ When Steam downloads Vulkan shader pre-caching packages, it processes and compil
 
 - **Panel & System Tray Indicator:**
   - **Idle:** Dimmed Steam icon when no shader compilation is running.
-  - **Active:** Lights up with live percentage completion (e.g., `Steam 74%`).
+  - **Active:** Lights up with live percentage completion (e.g., `74%`).
 - **Hover Tooltip:** Shows the currently compiling game title and pipeline counts at a glance.
 - **Click Popup Dashboard:**
   - Real game title (e.g., *Overwatch 2*, *HELLDIVERS™ 2*) & Steam App ID
@@ -39,7 +38,7 @@ When Steam downloads Vulkan shader pre-caching packages, it processes and compil
   - Active CPU thread count allocated to Fossilize
 - **Lightweight & Efficient:** Pure QML frontend calling a fast (~30ms) Python helper that inspects Steam's local logs and process table without CPU overhead.
 
-Completion is calculated from the completed/total replay counts when available, because Steam's logged percentage can disagree with them. It uses whole percentages rounded down and falls back to Steam's percentage when counts are unavailable. Steam can revise the total during replay, so the percentage is not an estimate of time remaining.
+Steam can process a game in several passes, replaying a different set of pipelines in each. The percentage and counts cover the **current pass**, so they start again from 0 when the next pass begins; the popup and tooltip show the pass number (e.g., `Pass 2: 1%`). Steam's own logged percentage averages all passes equally, however small, so it can reach 50% with almost all the work remaining. The widget only falls back to it when counts are unavailable. Percentages are rounded down, and Steam can revise the total during a pass, so they are not an estimate of time remaining.
 
 ---
 
@@ -90,27 +89,32 @@ To test the widget UI and animations without waiting for an actual game update, 
 python3 -c '
 import time, json, os
 
+mock = os.path.join(os.environ["XDG_RUNTIME_DIR"], "steam_shader_mock.json")
 total = 42800
 steps = [5, 15, 30, 48, 65, 80, 92, 100]
 
-for pct in steps:
-    with open("/tmp/steam_shader_mock.json", "w") as f:
-        json.dump({
-            "active": True,
-            "game": "Overwatch 2",
-            "app_id": "2357570",
-            "percent": pct,
-            "counts": f"{int(total * pct / 100)} / {total}",
-            "threads": 12,
-            "status": f"{pct}%"
-        }, f)
+try:
+    for pct in steps:
+        with open(mock, "w") as f:
+            json.dump({
+                "active": True,
+                "game": "Overwatch 2",
+                "app_id": "2357570",
+                "percent": pct,
+                "counts": f"{int(total * pct / 100)} / {total}",
+                "pass": 1,
+                "threads": 12,
+                "status": f"{pct}%"
+            }, f)
+        time.sleep(2)
     time.sleep(2)
-
-time.sleep(2)
-if os.path.exists("/tmp/steam_shader_mock.json"):
-    os.remove("/tmp/steam_shader_mock.json")
+finally:
+    if os.path.exists(mock):
+        os.remove(mock)
 '
 ```
+
+The widget ignores a simulation file that has not been updated for 30 seconds.
 
 ---
 

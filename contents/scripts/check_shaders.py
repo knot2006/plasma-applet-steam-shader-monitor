@@ -4,7 +4,11 @@ import sys
 import re
 import subprocess
 import json
+import time
 from datetime import datetime
+
+MOCK_MAX_AGE = 30  # seconds
+LOG_TAIL_BYTES = 256 * 1024  # long jobs log for hours after their start line
 
 
 def process_start_time(pid):
@@ -17,51 +21,73 @@ def process_start_time(pid):
     except (OSError, ValueError, IndexError, StopIteration):
         return None
 
-def check():
-    mock_file = "/tmp/steam_shader_mock.json"
-    if os.path.exists(mock_file):
-        try:
-            with open(mock_file) as mf:
-                return json.load(mf)
-        except Exception:
-            pass
+def read_mock():
+    # The runtime directory is private to the user, unlike /tmp.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime_dir:
+        return None
+    mock_file = os.path.join(runtime_dir, "steam_shader_mock.json")
+    try:
+        # Ignore leftovers from an interrupted simulation.
+        if not os.path.isfile(mock_file) or time.time() - os.path.getmtime(mock_file) > MOCK_MAX_AGE:
+            return None
+        with open(mock_file) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
-    p = subprocess.run(["pgrep", "-u", str(os.getuid()), "-af", "fossilize_replay"], capture_output=True, text=True)
-    if p.returncode != 0:
+
+def check():
+    mock = read_mock()
+    if mock is not None:
+        return mock
+
+    # Match the process name, not the command line, which unrelated commands can mention.
+    # The kernel truncates process names to 15 characters.
+    p = subprocess.run(["pgrep", "-u", str(os.getuid()), "-ax", "fossilize_replay"[:15]], capture_output=True, text=True)
+    if p.returncode not in (0, 1):  # 1 means no match; anything else is a failure
+        raise RuntimeError(f"pgrep failed: {p.stderr.strip()}")
+
+    command = next((line for line in p.stdout.splitlines() if re.search(r"shadercache/\d+/", line)), "")
+    if not command:
         return {
             "active": False,
             "game": "",
             "app_id": "",
             "percent": 0,
             "counts": "",
+            "pass": 0,
             "threads": 0,
             "status": "Idle"
         }
 
-    command = next((line for line in p.stdout.splitlines() if re.search(r"shadercache/\d+/", line)), "")
-    started_at = process_start_time(command.split()[0]) if command else None
+    started_at = process_start_time(command.split()[0])
     threads = 0
     tm = re.search(r"--num-threads\s+(\d+)", command)
     if tm:
         threads = int(tm.group(1))
 
-    m_cmd = re.search(r"shadercache/(\d+)/", command)
-    cmd_appid = m_cmd.group(1) if m_cmd else ""
+    app_id = re.search(r"shadercache/(\d+)/", command).group(1)
 
     roots = [os.path.expanduser(path) for path in (
         "~/.steam/root", "~/.steam/steam", "~/.local/share/Steam", "~/.steam/debian-installation"
     )]
     steam_root = next((path for path in roots if os.path.isdir(path)), roots[2])
     log_file = os.path.join(steam_root, "logs", "shader_log.txt")
-    app_id = cmd_appid
     percent = 0
     counts = ""
+    replay_pass = 0
 
     if os.path.exists(log_file):
         try:
             with open(log_file, "rb") as f:
-                f.seek(max(0, os.path.getsize(log_file) - 16384))
+                f.seek(max(0, os.path.getsize(log_file) - LOG_TAIL_BYTES))
                 content = f.read().decode("utf-8", "ignore")
+                # A job can replay several databases in turn, one process per pass.
+                job_start = content.rfind(f"Starting processing job for app {app_id}!")
+                if job_start != -1:
+                    replay_pass = content.count(f"Starting replay of FOZ databases for AppID {app_id} ", job_start)
                 matches = re.findall(r"\[([^\]]+)\][^\n]*?replaying (\d+)\s*\((\d+)%(?:,\s*([^)]+))?\)", content)
                 for timestamp, logged_appid, pct_str, logged_counts in reversed(matches):
                     if logged_appid != app_id or started_at is None:
@@ -74,7 +100,7 @@ def check():
                     if logged_at >= int(started_at):
                         percent = int(pct_str)
                         counts = logged_counts
-                        # Steam's percentage can disagree with the reported replay counts.
+                        # Counts cover the current pass; Steam's percentage averages all passes.
                         count_match = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", counts)
                         if count_match:
                             completed, total = map(int, count_match.groups())
@@ -121,6 +147,7 @@ def check():
         "app_id": app_id,
         "percent": percent,
         "counts": counts,
+        "pass": replay_pass,
         "threads": threads,
         "status": f"{percent}%"
     }

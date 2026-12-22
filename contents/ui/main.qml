@@ -11,17 +11,59 @@ PlasmoidItem {
     id: root
 
     property bool isActive: false
+    property bool hasError: false
     property string gameTitle: "No Active Shader Job"
     property string appId: ""
     property int percent: 0
     property string counts: ""
+    property int replayPass: 0
+    readonly property string progressText: (replayPass > 0 ? "Pass " + replayPass + ": " : "") + percent + "%"
     property int threads: 0
     property string statusText: "Idle"
 
     toolTipMainText: isActive ? gameTitle : "Steam Shaders"
-    toolTipSubText: isActive ? ("Compiling shaders: " + percent + "% (" + counts + ")") : "No shaders currently compiling"
+    toolTipSubText: {
+        if (hasError)
+            return "Could not check shader status"
+        if (!isActive)
+            return "No shaders currently compiling"
+        return "Compiling shaders: " + progressText + (counts ? " (" + counts + ")" : "")
+    }
 
     Plasmoid.icon: "steam"
+
+    function updateStatus(exitCode, stdout) {
+        try {
+            if (exitCode !== 0)
+                throw new Error("helper exited with code " + exitCode)
+            var info = JSON.parse(stdout)
+            if (info.active) {
+                root.gameTitle = info.game || "Steam Game"
+                root.appId = info.app_id || ""
+                root.percent = info.percent || 0
+                root.counts = info.counts || ""
+                root.replayPass = info.pass || 0
+                root.threads = info.threads || 0
+                root.statusText = info.status || (root.percent + "%")
+            }
+            root.isActive = !!info.active
+            root.hasError = false
+        } catch (e) {
+            if (!root.hasError)
+                console.warn("Steam Shader Monitor: " + e)
+            root.isActive = false
+            root.hasError = true
+        }
+        if (!root.isActive) {
+            root.statusText = root.hasError ? "Error" : "Idle"
+            root.gameTitle = "No Active Shader Job"
+            root.appId = ""
+            root.percent = 0
+            root.counts = ""
+            root.replayPass = 0
+            root.threads = 0
+        }
+    }
 
     Plasma5Support.DataSource {
         id: shaderSource
@@ -29,29 +71,10 @@ PlasmoidItem {
         connectedSources: []
 
         onNewData: (sourceName, data) => {
+            if (data["exit code"] === undefined)
+                return
             disconnectSource(sourceName)
-            if (data["exit code"] === 0 && data.stdout) {
-                try {
-                    var info = JSON.parse(data.stdout.trim())
-                    root.isActive = info.active
-                    if (info.active) {
-                        root.gameTitle = info.game || "Steam Game"
-                        root.appId = info.app_id || ""
-                        root.percent = info.percent || 0
-                        root.counts = info.counts || ""
-                        root.threads = info.threads || 0
-                        root.statusText = info.status || (root.percent + "%")
-                    } else {
-                        root.statusText = "Idle"
-                        root.gameTitle = "No Active Shader Job"
-                        root.percent = 0
-                        root.counts = ""
-                        root.appId = ""
-                    }
-                } catch (e) {
-                    print("Error parsing shader json: " + e)
-                }
-            }
+            root.updateStatus(data["exit code"], data.stdout)
         }
     }
 
@@ -76,7 +99,10 @@ PlasmoidItem {
         anchors.fill: parent
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton
-        onClicked: root.expanded = !root.expanded
+        // Pressing can close the popup by taking its focus, so remember the state before the click.
+        property bool wasExpanded: false
+        onPressed: wasExpanded = root.expanded
+        onClicked: root.expanded = !wasExpanded
 
         RowLayout {
             id: compactLayout
@@ -127,7 +153,8 @@ PlasmoidItem {
                         font.pointSize: Kirigami.Theme.defaultFont.pointSize + 1
                     }
                     PlasmaComponents.Label {
-                        text: root.isActive ? "Background compile in progress" : "Idle (no compilation active)"
+                        text: root.isActive ? "Background compile in progress"
+                            : root.hasError ? "Status unavailable" : "Idle (no compilation active)"
                         opacity: 0.7
                         font.pointSize: Kirigami.Theme.smallFont.pointSize
                     }
@@ -175,7 +202,7 @@ PlasmoidItem {
                 RowLayout {
                     Layout.fillWidth: true
                     PlasmaComponents.Label {
-                        text: root.percent + "% completed"
+                        text: root.progressText + " completed"
                         font.bold: true
                     }
                     Item { Layout.fillWidth: true }
@@ -193,7 +220,7 @@ PlasmoidItem {
                 visible: !root.isActive
 
                 PlasmaComponents.Label {
-                    text: "✓ All shaders up to date"
+                    text: root.hasError ? "Could not check shader status" : "No shaders compiling"
                     opacity: 0.6
                     Layout.alignment: Qt.AlignHCenter
                 }
